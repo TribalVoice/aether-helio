@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { useRef, type ChangeEvent, type ReactNode } from "react";
 import {
   Aperture,
   Camera,
@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { clsx } from "clsx";
 import { CC_PRESETS, formatCC, portLabel } from "@/lib/midi";
+import { formatTakeTime, parseTake } from "@/lib/take";
 import { applyCurve, clamp01, type Curve } from "@/lib/signal";
 import { useHelioEngine, type CellLive } from "@/hooks/use-helio-engine";
 import {
@@ -54,6 +55,9 @@ export function HelioApp() {
   const cell = cells[focus];
   const liveCell = engine.live.cells[focus];
   const drag = useRef<{ id: CellId; y: number; start: number } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const displayMode =
+    engine.live.takePlay && engine.takeSource ? engine.takeSource : mode;
 
   return (
     <main className="shell mx-auto min-h-dvh w-full max-w-5xl">
@@ -96,11 +100,11 @@ export function HelioApp() {
                 <CellOrb
                   key={id}
                   id={id}
-                  name={cellName(mode, id)}
+                  name={cellName(displayMode, id)}
                   settings={cells[id]}
                   live={engine.live.cells[id]}
                   focused={focus === id}
-                  draggable={mode === "bench"}
+                  draggable={mode === "bench" && !engine.live.takePlay}
                   onFocus={() => setFocus(id)}
                   onDragStart={(y) => {
                     setFocus(id);
@@ -117,11 +121,11 @@ export function HelioApp() {
                 />
               ))}
             </div>
-            {mode === "bench" ? (
+            {mode === "bench" && !engine.live.takePlay && !engine.live.takeRec ? (
               <div className="mt-4 grid grid-cols-2 gap-3">
                 {([0, 1] as const).map((id) => (
                   <label key={id} className="block">
-                    <span className="sr-only">{cellName(mode, id)} level</span>
+                    <span className="sr-only">{cellName(displayMode, id)} level</span>
                     <input
                       className="fader"
                       type="range"
@@ -138,11 +142,15 @@ export function HelioApp() {
               </div>
             ) : (
               <p className="mt-4 text-center font-mono text-xs tracking-widest text-muted uppercase">
-                {mode === "ambient" && engine.live.lux !== null
-                  ? `${Math.round(engine.live.lux)} lx`
-                  : mode === "camera"
-                    ? "Lens live"
-                    : "Waiting"}
+                {engine.live.takeRec
+                  ? `Rec ${formatTakeTime(engine.live.takePos)}`
+                  : engine.live.takePlay
+                    ? `Play ${formatTakeTime(engine.live.takePos)} / ${formatTakeTime(engine.live.takeDur)}`
+                    : mode === "ambient" && engine.live.lux !== null
+                      ? `${Math.round(engine.live.lux)} lx`
+                      : mode === "camera"
+                        ? "Lens live"
+                        : "Waiting"}
               </p>
             )}
           </section>
@@ -227,6 +235,140 @@ export function HelioApp() {
             </p>
           </section>
 
+          <section className="rounded-2xl border border-line bg-panel p-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="font-mono text-xs tracking-widest text-muted uppercase">
+                Take
+              </h2>
+              <span className="font-mono text-xs tabular-nums text-muted">
+                {engine.live.takeRec
+                  ? formatTakeTime(engine.live.takePos)
+                  : `${formatTakeTime(engine.live.takePos)} / ${formatTakeTime(engine.live.takeDur)}`}
+              </span>
+            </div>
+            <p className="mt-2 text-sm text-pretty text-muted">
+              Records the raw light, not the MIDI. Playback runs that take
+              through the calibration and scaling you have set now.
+              {engine.takeSource
+                ? ` Recorded from the ${engine.takeSource}.`
+                : ""}
+            </p>
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => engine.toggleRecord()}
+                className={clsx(
+                  "min-h-11 rounded-xl border font-mono text-xs tracking-widest uppercase",
+                  engine.live.takeRec
+                    ? "border-sun bg-sun text-bg"
+                    : "border-line bg-inset text-ink",
+                )}
+              >
+                {engine.live.takeRec ? "Stop" : "Record"}
+              </button>
+              <button
+                type="button"
+                onClick={() => engine.togglePlay()}
+                disabled={!engine.takeSource || engine.live.takeRec}
+                className={clsx(
+                  "min-h-11 rounded-xl border font-mono text-xs tracking-widest uppercase disabled:opacity-40",
+                  engine.live.takePlay
+                    ? "border-sun bg-sun text-bg"
+                    : "border-line bg-inset text-ink",
+                )}
+              >
+                {engine.live.takePlay ? "Pause" : "Play"}
+              </button>
+              <button
+                type="button"
+                aria-pressed={engine.loop}
+                onClick={() => engine.setLoop(!engine.loop)}
+                className={clsx(
+                  "min-h-11 rounded-xl border font-mono text-xs tracking-widest uppercase",
+                  engine.loop
+                    ? "border-sun bg-sun text-bg"
+                    : "border-line bg-inset text-ink",
+                )}
+              >
+                Loop
+              </button>
+            </div>
+            <label className="mt-3 block">
+              <span className="sr-only">Playhead</span>
+              <input
+                className="fader"
+                type="range"
+                min={0}
+                max={Math.max(engine.live.takeDur, 0.001)}
+                step={0.01}
+                value={Math.min(engine.live.takePos, Math.max(engine.live.takeDur, 0.001))}
+                disabled={!engine.takeSource || engine.live.takeRec}
+                onChange={(e) => engine.seek(Number(e.target.value))}
+              />
+            </label>
+            <div className="mt-1 grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={!engine.takeSource}
+                onClick={() => {
+                  const take = engine.getTake();
+                  if (!take) return;
+                  const url = URL.createObjectURL(
+                    new Blob([JSON.stringify(take)], {
+                      type: "application/json",
+                    }),
+                  );
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = "aether-helio-take.json";
+                  link.click();
+                  URL.revokeObjectURL(url);
+                }}
+                className="min-h-11 rounded-xl border border-line bg-inset font-mono text-xs tracking-widest text-ink uppercase disabled:opacity-40"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="min-h-11 rounded-xl border border-line bg-inset font-mono text-xs tracking-widest text-ink uppercase"
+              >
+                Load
+              </button>
+              <button
+                type="button"
+                disabled={!engine.takeSource}
+                onClick={() => engine.clearTake()}
+                className="min-h-11 rounded-xl border border-line bg-inset font-mono text-xs tracking-widest text-ink uppercase disabled:opacity-40"
+              >
+                Clear
+              </button>
+            </div>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="application/json,.json"
+              className="sr-only"
+              onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                void file.text().then((text) => {
+                  try {
+                    const take = parseTake(JSON.parse(text));
+                    if (!take) {
+                      engine.setFault("That file is not a Helio take.");
+                      return;
+                    }
+                    engine.adoptTake(take);
+                  } catch {
+                    engine.setFault("Could not read that take.");
+                  }
+                });
+              }}
+            />
+          </section>
+
           <button
             type="button"
             onClick={() => void engine.toggleStream()}
@@ -299,7 +441,7 @@ export function HelioApp() {
                       : "border-line bg-inset text-ink",
                   )}
                 >
-                  {cellName(mode, id)}
+                  {cellName(displayMode, id)}
                 </button>
               ))}
             </div>
@@ -367,7 +509,7 @@ export function HelioApp() {
                     )}
                   >
                     <span className="tracking-widest uppercase">
-                      {cellName(mode, id)}
+                      {cellName(displayMode, id)}
                     </span>
                     <span>
                       {formatCC(
@@ -388,7 +530,7 @@ export function HelioApp() {
 
           <section className="rounded-2xl border border-line bg-panel p-4">
             <h2 className="font-mono text-xs tracking-widest text-muted uppercase">
-              Calibrate · {cellName(mode, focus)}
+              Calibrate · {cellName(displayMode, focus)}
             </h2>
             <p className="mt-2 text-sm text-pretty text-muted">
               Cover the cell and set dark. Point it at the brightest light
@@ -442,7 +584,7 @@ export function HelioApp() {
 
           <section className="rounded-2xl border border-line bg-panel p-4">
             <h2 className="font-mono text-xs tracking-widest text-muted uppercase">
-              Scale · {cellName(mode, focus)}
+              Scale · {cellName(displayMode, focus)}
             </h2>
             <div
               className="mt-3 grid grid-cols-4 gap-2"

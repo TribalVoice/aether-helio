@@ -119,6 +119,18 @@ Still the focused cell. The order is: calibrate, then sensitivity, then the curv
 4. Leave Log, 1.0×, and 80 ms until the gesture feels right.
 5. On a computer or an Android phone in Chrome, plug in the interface, tap **Enable**, pick the port, and tap **Send MIDI**.
 
+## Take
+
+Record stores the raw light from whichever source is running: Bench, Camera, or Sensor. It does not store the MIDI, the calibration, or the curve.
+
+**Record** / **Stop.** A take can run for 15 minutes. Stopping replaces the take kept in this browser. Save first if you want the previous one.
+
+**Play** / **Pause.** Playback feeds the recorded light through whatever calibration, curve, sensitivity, slew, floor, ceiling, channel, and CC are set now. Change those while it plays and the MIDI follows. **Loop** repeats the take.
+
+The scrubber moves through the take. **Save** downloads `aether-helio-take.json`. **Load** reads one back. **Clear** forgets the take in this browser.
+
+The last take is kept on this phone after a reload. Sending still needs **Send MIDI** and a port.
+
 ## What is saved
 
 Saved on this phone, in this browser: both cells' channel, CC, mute, calibration, invert, curve, sensitivity, slew, floor, and ceiling; which cell is focused; the bench fader positions; the last USB port.

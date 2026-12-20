@@ -14,6 +14,16 @@ import {
   explainError,
   type Facing,
 } from "@/lib/sensors";
+import {
+  duration,
+  MAX_SAMPLES,
+  quantizeRaw,
+  sampleAt,
+  TAKE_RATE,
+  type Take,
+  type TakeSource,
+} from "@/lib/take";
+import { loadTake, persistTake } from "@/lib/take-store";
 import { useHelio, type CellSettings } from "@/store/helio";
 
 export type CellLive = { raw: number; scaled: number; cc: number };
@@ -24,6 +34,10 @@ export type LiveState = {
   lastHex: string;
   log: string[];
   lux: number | null;
+  takeRec: boolean;
+  takePlay: boolean;
+  takePos: number;
+  takeDur: number;
 };
 
 function evalCell(
@@ -55,6 +69,10 @@ function seedLive(): LiveState {
     lastHex: "",
     log: [],
     lux: null,
+    takeRec: false,
+    takePlay: false,
+    takePos: 0,
+    takeDur: 0,
   };
 }
 
@@ -64,6 +82,20 @@ export function useHelioEngine() {
   const ambientRef = useRef<AmbientMeter | null>(null);
   const accessRef = useRef<MIDIAccess | null>(null);
   const facingRef = useRef<Facing>("user");
+  const transportRef = useRef<"live" | "record" | "play">("live");
+  const loopRef = useRef(true);
+  const takeRef = useRef<Take | null>(null);
+  const recRef = useRef<{
+    next: number;
+    source: TakeSource;
+    samples: [number, number][];
+  } | null>(null);
+  const playRef = useRef<{ origin: number; offset: number } | null>(null);
+  const cueRef = useRef(0);
+  const resetSmoothRef = useRef(false);
+  const commitRef = useRef<() => void>(() => {});
+  const [takeSource, setTakeSource] = useState<TakeSource | null>(null);
+  const [loop, setLoopState] = useState(true);
 
   const [live, setLive] = useState<LiveState>(seedLive);
   const liveRef = useRef(live);
@@ -82,6 +114,11 @@ export function useHelioEngine() {
     setMidiApi(
       typeof navigator !== "undefined" && "requestMIDIAccess" in navigator,
     );
+    void loadTake().then((take) => {
+      if (!take) return;
+      takeRef.current = take;
+      setTakeSource(take.source);
+    });
   }, []);
 
   useEffect(() => {
@@ -113,26 +150,71 @@ export function useHelioEngine() {
         follow = hold[0];
       }
 
-      let lux: number | null = null;
-      let raws: [number, number] = hold;
-
-      if (state.mode === "bench") {
-        raws = [state.bench[0], state.bench[1]];
-      } else if (state.mode === "camera") {
-        const video = videoRef.current;
-        const sample = video
-          ? cameraRef.current?.sample(video, facingRef.current === "user")
-          : null;
-        if (sample) raws = [sample.left, sample.right];
-      } else if (ambientRef.current?.running) {
-        lux = ambientRef.current.lux;
-        const level = luxToRaw(lux);
-        follow += (level - follow) * (1 - Math.exp(-dt / 0.45));
-        raws = [level, clamp01(Math.abs(level - follow) * 6)];
+      if (resetSmoothRef.current) {
+        smoothers[0].reset();
+        smoothers[1].reset();
+        resetSmoothRef.current = false;
       }
 
-      hold[0] = raws[0];
-      hold[1] = raws[1];
+      let lux: number | null = null;
+      let raws: [number, number] = hold;
+      const playing =
+        transportRef.current === "play" && takeRef.current !== null;
+
+      if (playing && takeRef.current) {
+        const take = takeRef.current;
+        const play = playRef.current ?? {
+          origin: now,
+          offset: cueRef.current,
+        };
+        playRef.current = play;
+        const dur = duration(take);
+        let elapsed = play.offset + (now - play.origin) / 1000;
+        if (dur <= 0) {
+          transportRef.current = "live";
+          playRef.current = null;
+        } else if (loopRef.current) {
+          if (elapsed >= dur) {
+            elapsed = elapsed % dur;
+            play.origin = now;
+            play.offset = elapsed;
+          }
+        } else if (elapsed >= dur) {
+          elapsed = dur;
+          cueRef.current = 0;
+          transportRef.current = "live";
+          playRef.current = null;
+        }
+        if (transportRef.current === "play") cueRef.current = elapsed;
+        raws = sampleAt(take, Math.min(elapsed, Math.max(dur, 0)));
+      } else {
+        if (state.mode === "bench") {
+          raws = [state.bench[0], state.bench[1]];
+        } else if (state.mode === "camera") {
+          const video = videoRef.current;
+          const sample = video
+            ? cameraRef.current?.sample(video, facingRef.current === "user")
+            : null;
+          if (sample) raws = [sample.left, sample.right];
+        } else if (ambientRef.current?.running) {
+          lux = ambientRef.current.lux;
+          const level = luxToRaw(lux);
+          follow += (level - follow) * (1 - Math.exp(-dt / 0.45));
+          raws = [level, clamp01(Math.abs(level - follow) * 6)];
+        }
+        hold[0] = raws[0];
+        hold[1] = raws[1];
+      }
+
+      if (transportRef.current === "record" && recRef.current) {
+        const rec = recRef.current;
+        if (now >= rec.next) {
+          rec.samples.push([quantizeRaw(raws[0]), quantizeRaw(raws[1])]);
+          rec.next += 1000 / TAKE_RATE;
+          if (now - rec.next > 1000) rec.next = now + 1000 / TAKE_RATE;
+          if (rec.samples.length >= MAX_SAMPLES) commitRef.current();
+        }
+      }
 
       const cells: [CellLive, CellLive] = [
         evalCell(raws[0], state.cells[0], smoothers[0], dt),
@@ -173,12 +255,24 @@ export function useHelioEngine() {
 
       if (now - lastUi > 48) {
         lastUi = now;
+        const take = takeRef.current;
+        const dur = take ? duration(take) : 0;
+        const rec = transportRef.current === "record";
+        const play = transportRef.current === "play";
+        let pos = cueRef.current;
+        if (rec && recRef.current && recRef.current.samples.length > 1) {
+          pos = (recRef.current.samples.length - 1) / TAKE_RATE;
+        }
         setLive({
           cells,
           sent,
           lastHex,
           log: log.slice(),
           lux,
+          takeRec: rec,
+          takePlay: play,
+          takePos: pos,
+          takeDur: rec ? pos : dur,
         });
       }
       raf = requestAnimationFrame(tick);
@@ -311,6 +405,102 @@ export function useHelioEngine() {
     useHelio.getState().setStreaming(true);
   }
 
+  commitRef.current = () => {
+    const rec = recRef.current;
+    recRef.current = null;
+    if (transportRef.current === "record") transportRef.current = "live";
+    if (!rec || rec.samples.length < 2) {
+      setFault("Hold record a little longer.");
+      return;
+    }
+    const take: Take = {
+      version: 1,
+      source: rec.source,
+      rate: TAKE_RATE,
+      samples: rec.samples,
+    };
+    takeRef.current = take;
+    cueRef.current = 0;
+    setTakeSource(take.source);
+    void persistTake(take);
+    if (rec.samples.length >= MAX_SAMPLES) {
+      setFault("Take stopped at 15 minutes.");
+    }
+  };
+
+  function toggleRecord() {
+    if (transportRef.current === "record") {
+      commitRef.current();
+      return;
+    }
+    transportRef.current = "record";
+    playRef.current = null;
+    recRef.current = {
+      next: performance.now(),
+      source: useHelio.getState().mode,
+      samples: [],
+    };
+    setFault(null);
+  }
+
+  function togglePlay() {
+    const take = takeRef.current;
+    if (!take || duration(take) <= 0) return;
+    if (transportRef.current === "record") commitRef.current();
+    if (transportRef.current === "play") {
+      transportRef.current = "live";
+      playRef.current = null;
+      return;
+    }
+    const start = Math.min(cueRef.current, duration(take));
+    playRef.current = { origin: performance.now(), offset: start };
+    transportRef.current = "play";
+    resetSmoothRef.current = true;
+    setFault(null);
+  }
+
+  function setLoop(next: boolean) {
+    loopRef.current = next;
+    setLoopState(next);
+  }
+
+  function seek(seconds: number) {
+    const take = takeRef.current;
+    const dur = take ? duration(take) : 0;
+    const t = Math.min(dur, Math.max(0, seconds));
+    cueRef.current = t;
+    if (playRef.current) {
+      playRef.current.origin = performance.now();
+      playRef.current.offset = t;
+      resetSmoothRef.current = true;
+    }
+  }
+
+  function getTake(): Take | null {
+    return takeRef.current;
+  }
+
+  function adoptTake(take: Take) {
+    transportRef.current = "live";
+    playRef.current = null;
+    recRef.current = null;
+    takeRef.current = take;
+    cueRef.current = 0;
+    setTakeSource(take.source);
+    void persistTake(take);
+    setFault(null);
+  }
+
+  function clearTake() {
+    transportRef.current = "live";
+    playRef.current = null;
+    recRef.current = null;
+    takeRef.current = null;
+    cueRef.current = 0;
+    setTakeSource(null);
+    void persistTake(null);
+  }
+
   return {
     videoRef,
     live,
@@ -327,5 +517,14 @@ export function useHelioEngine() {
     selectFacing,
     connectMidi,
     toggleStream,
+    takeSource,
+    loop,
+    toggleRecord,
+    togglePlay,
+    setLoop,
+    seek,
+    getTake,
+    adoptTake,
+    clearTake,
   };
 }
